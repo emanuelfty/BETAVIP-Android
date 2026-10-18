@@ -1,0 +1,178 @@
+name: Build Android (debug + release + AAB)
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Localizar y extraer el proyecto
+        id: prep
+        shell: bash
+        run: |
+          set -eu
+          WORK="$RUNNER_TEMP/proj"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+
+          ZIP=$(find "$GITHUB_WORKSPACE" -path "$GITHUB_WORKSPACE/.git" -prune -o -type f -iname '*.zip' -print | head -n 1)
+          if [ -n "$ZIP" ]; then
+            echo "ZIP encontrado: $ZIP"
+            unzip -q -o "$ZIP" -d "$WORK"
+            SRC="$WORK"
+          else
+            echo "No hay ZIP; se usa el contenido del repositorio"
+            SRC="$GITHUB_WORKSPACE"
+          fi
+
+          SETTINGS=$(find "$SRC" \( -path '*/__MACOSX' -o -path '*/.git' \) -prune -o -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print | awk -F/ '{print NF, $0}' | sort -n | head -n 1 | cut -d' ' -f2-)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::No se encontró settings.gradle(.kts) del proyecto Android"
+            exit 1
+          fi
+          PROJ=$(dirname "$SETTINGS")
+          echo "Proyecto: $PROJ"
+          echo "dir=$PROJ" >> "$GITHUB_OUTPUT"
+
+      - name: Android SDK del runner y licencias
+        shell: bash
+        run: |
+          set -eu
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sudo mkdir -p "$SDK/licenses"
+          printf '\n24333f8a63b6825ea9c5514f83c2829b004d1fee\nd56f5187479451eabf01fb78af6dfcb131a6481e\n84831b9409646a918e30573bab4c9c91346d8abd\n' | sudo tee "$SDK/licenses/android-sdk-license" > /dev/null
+          printf '\n84831b9409646a918e30573bab4c9c91346d8abd\n' | sudo tee "$SDK/licenses/android-sdk-preview-license" > /dev/null
+          sudo chown -R "$(id -u):$(id -g)" "$SDK" || true
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK" > "${{ steps.prep.outputs.dir }}/local.properties"
+
+      - name: Generar Gradle Wrapper si hace falta
+        shell: bash
+        working-directory: ${{ steps.prep.outputs.dir }}
+        run: |
+          set -eu
+          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            VER=$(sed -n 's#.*gradle-\([0-9][0-9.]*\)-\(bin\|all\)\.zip.*#\1#p' gradle/wrapper/gradle-wrapper.properties 2>/dev/null | head -n 1)
+            VER="${VER:-8.9}"
+            echo "Generando wrapper Gradle $VER"
+            T=$(mktemp -d)
+            (cd "$T" && gradle wrapper --gradle-version "$VER" --no-daemon)
+            mkdir -p gradle/wrapper
+            cp "$T/gradlew" "$T/gradlew.bat" .
+            cp "$T/gradle/wrapper/gradle-wrapper.jar" "$T/gradle/wrapper/gradle-wrapper.properties" gradle/wrapper/
+          fi
+          chmod +x gradlew
+
+      - name: Restaurar llave de firma (si ya existe)
+        uses: actions/cache@v4
+        with:
+          path: ~/betavip-signing
+          key: betavip-signing-v1
+
+      - name: Generar llave de firma si no existe
+        shell: bash
+        run: |
+          set -eu
+          D="$HOME/betavip-signing"
+          mkdir -p "$D"
+          chmod 700 "$D"
+          if [ ! -f "$D/betavip-release.jks" ] || [ ! -f "$D/password.txt" ]; then
+            PW=$(openssl rand -hex 16)
+            echo "::add-mask::$PW"
+            printf '%s' "$PW" > "$D/password.txt"
+            rm -f "$D/betavip-release.jks"
+            keytool -genkeypair -alias betavip -keyalg RSA -keysize 2048 -validity 10000 \
+              -storetype PKCS12 -keystore "$D/betavip-release.jks" \
+              -storepass "$PW" -keypass "$PW" \
+              -dname "CN=BETAVIP, OU=Mobile, O=BETAVIP, C=US" > /dev/null 2>&1
+            chmod 600 "$D/betavip-release.jks" "$D/password.txt"
+          fi
+          PW=$(cat "$D/password.txt")
+          echo "::add-mask::$PW"
+          {
+            echo "BV_KS=$D/betavip-release.jks"
+            echo "BV_ALIAS=betavip"
+            echo "BV_PASS=$PW"
+          } >> "$GITHUB_ENV"
+
+      - name: Script de firma para Gradle (sin tocar el proyecto)
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/betavip-signing.init.gradle" <<'EOF'
+          allprojects {
+              afterEvaluate { p ->
+                  if (p.plugins.hasPlugin('com.android.application')) {
+                      def android = p.extensions.findByName('android')
+                      def cfg = android.signingConfigs.create('betavipAuto')
+                      cfg.storeFile = new File(System.getenv('BV_KS'))
+                      cfg.storePassword = System.getenv('BV_PASS')
+                      cfg.keyAlias = System.getenv('BV_ALIAS')
+                      cfg.keyPassword = System.getenv('BV_PASS')
+                      android.buildTypes.getByName('release').signingConfig = cfg
+                  }
+              }
+          }
+          EOF
+
+      - name: Cache de Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Compilar assembleDebug, assembleRelease y bundleRelease
+        shell: bash
+        working-directory: ${{ steps.prep.outputs.dir }}
+        run: |
+          ./gradlew assembleDebug assembleRelease bundleRelease \
+            --init-script "$RUNNER_TEMP/betavip-signing.init.gradle" \
+            --no-daemon --stacktrace
+
+      - name: Reunir archivos generados y llave
+        shell: bash
+        run: |
+          set -eu
+          P="${{ steps.prep.outputs.dir }}"
+          OUT="$RUNNER_TEMP/BETAVIP-build"
+          rm -rf "$OUT"
+          mkdir -p "$OUT/apk-debug" "$OUT/apk-release" "$OUT/aab-release" "$OUT/llave-de-firma"
+          cp "$P"/app/build/outputs/apk/debug/*.apk "$OUT/apk-debug/"
+          cp "$P"/app/build/outputs/apk/release/*.apk "$OUT/apk-release/"
+          cp "$P"/app/build/outputs/bundle/release/*.aab "$OUT/aab-release/"
+          cp "$HOME/betavip-signing/betavip-release.jks" "$OUT/llave-de-firma/"
+          {
+            echo "alias: betavip"
+            echo "tipo: PKCS12"
+            echo "contraseña (almacén y llave): $(cat "$HOME/betavip-signing/password.txt")"
+          } > "$OUT/llave-de-firma/datos-de-la-llave.txt"
+          chmod 600 "$OUT/llave-de-firma/"*
+          echo "OUT_DIR=$OUT" >> "$GITHUB_ENV"
+
+      - name: Subir artefacto único
+        uses: actions/upload-artifact@v4
+        with:
+          name: BETAVIP-build
+          path: ${{ env.OUT_DIR }}
+          retention-days: 14
+          if-no-files-found: error
