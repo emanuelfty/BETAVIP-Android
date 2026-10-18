@@ -73,6 +73,7 @@ jobs:
             VER="${VER:-8.9}"
             echo "Generando wrapper Gradle $VER"
             T=$(mktemp -d)
+            touch "$T/settings.gradle"
             (cd "$T" && gradle wrapper --gradle-version "$VER" --no-daemon)
             mkdir -p gradle/wrapper
             cp "$T/gradlew" "$T/gradlew.bat" .
